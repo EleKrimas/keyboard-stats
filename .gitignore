@@ -1,0 +1,23 @@
+# 运行时数据（用户自己的统计数据，不入库）
+keyboard/
+*.db
+*.db-wal
+*.db-shm
+settings.json
+start.log
+crash.log
+
+# Python
+__pycache__/
+*.pyc
+
+# 构建中间产物
+构建_临时/
+build/
+dist/
+*.spec
+
+# 临时
+_*.log
+_*.png
+_demo.db
