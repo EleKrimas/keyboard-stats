@@ -11,7 +11,8 @@ crash.log
 __pycache__/
 *.pyc
 
-# 构建中间产物
+# 构建产物（由 测试/build_exe.py 本地生成，不入库）
+构建/
 构建_临时/
 build/
 dist/

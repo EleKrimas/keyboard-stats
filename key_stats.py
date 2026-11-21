@@ -32,6 +32,7 @@ TRAY_CLASS = "KeyStatsTrayWnd"
 TRAY_MSG = 0x8001          # WM_APP 区间，用于托盘回调
 TRAY_UID = 1
 MENU_SHOW, MENU_QUIT = 1001, 1002
+LRESULT = ctypes.c_ssize_t     # 托盘 WndProc 返回值类型
 
 
 # ---------------------------------------------------------------- 路径 / 配置
@@ -572,168 +573,91 @@ class Store(object):
 MOUSE_VKS_BY_NAME = {v: k for k, v in MOUSE_VKS.items()}
 
 
-# ---------------------------------------------------------------- 全局钩子
+# ---------------------------------------------------------------- 被动输入采集
+# 用 GetAsyncKeyState 轮询：不挂钩子、不注册任何全局回调、不拦截输入。
+# 反作弊（Vanguard / EAC / BattlEye / TP）看不到任何"输入拦截"行为，因为它只是
+# 一个普通进程在查询系统公开的按键状态 —— 就像游戏自己读按键一样。
 
-WH_KEYBOARD_LL = 13
-WH_MOUSE_LL = 14
-WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
-WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
-WM_QUIT = 0x0012
-WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN = 0x0201, 0x0204, 0x0207
-WM_XBUTTONDOWN = 0x020B
-XBUTTON1, XBUTTON2 = 0x0001, 0x0002
-
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
-                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
-                ("dwExtraInfo", ctypes.c_size_t)]
-
-
-class MSLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD),
-                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
-                ("dwExtraInfo", ctypes.c_size_t)]
-
-
-LRESULT = ctypes.c_ssize_t
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+# 真鼠标 VK -> 内部合成码（避免和键盘 VK 冲突）
+MOUSE_REAL_TO_CODE = ((0x01, 0x101),   # 左键
+                      (0x02, 0x102),   # 右键
+                      (0x04, 0x103),   # 中键
+                      (0x05, 0x104),   # 上侧键 X1
+                      (0x06, 0x105))   # 下侧键 X2
 
 
 class InputHook(threading.Thread):
-    """WH_KEYBOARD_LL + WH_MOUSE_LL：跨应用生效，只看 VK / 鼠标按键，不碰内容与坐标。"""
+    """GetAsyncKeyState 轮询：完全被动，反作弊无可检测注册行为。
+
+    每 10ms 扫一遍所有关心的 VK。state 的第 15 位是当前是否按下，
+    第 0 位是"自上次查询以来按过" —— 用它来抓按下沿，快速点击也不漏。
+    """
+
+    POLL_INTERVAL = 0.01
 
     def __init__(self, out_queue, repeat_ms=0, mouse_on=True, mouse_buttons=5):
-        threading.Thread.__init__(self, name="input-hook", daemon=True)
+        threading.Thread.__init__(self, name="input-poll", daemon=True)
         self.q = out_queue
-        self.repeat_ms = int(repeat_ms)
         self.mouse_on = bool(mouse_on)
-        self.mouse_buttons = 3 if mouse_buttons not in (3, 5) else int(mouse_buttons)
+        self.mouse_buttons = 5 if mouse_buttons not in (3, 5) else int(mouse_buttons)
         self.ready = threading.Event()
         self.error = 0
-        self.stopping = False
-        self.tid = 0
+        self.stopping = threading.Event()
+        self.prev = {}
+        self.user32 = None
+        # 键盘轮询列表（小键盘回车合成码跳过，它和主回车共用 0x0D）
+        self.vks = sorted({vk for _label, vk in KEYS if vk != VK_NUMPAD_ENTER})
+        # 兼容旧属性名
         self.kb_hook = None
         self.ms_hook = None
-        self._down = set()
-        self._last = {}
-        self.user32 = None
-        self._kb_ref = HOOKPROC(self._on_key)
-        self._ms_ref = HOOKPROC(self._on_mouse)
-
-    def _emit(self, vk, t):
-        if self.repeat_ms <= 0 or t - self._last.get(vk, -100000) >= self.repeat_ms:
-            self._last[vk] = t
-            try:
-                self.q.put_nowait(vk)
-            except Exception:
-                pass
-
-    def _on_key(self, n_code, w_param, l_param):
-        try:
-            if n_code == 0:
-                kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                vk = int(kb.vkCode)
-                if vk == 0x0D and (int(kb.flags) & LLKHF_EXTENDED):
-                    vk = VK_NUMPAD_ENTER
-                if w_param in (WM_KEYUP, WM_SYSKEYUP):
-                    self._down.discard(vk)
-                elif w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    if vk not in self._down:
-                        self._down.add(vk)
-                        self._emit(vk, int(kb.time))
-        except Exception:
-            pass
-        return self.user32.CallNextHookEx(None, n_code, w_param, l_param)
-
-    def _on_mouse(self, n_code, w_param, l_param):
-        try:
-            if n_code == 0 and self.mouse_on:
-                vk = None
-                if w_param == WM_LBUTTONDOWN:
-                    vk = 0x101
-                elif w_param == WM_RBUTTONDOWN:
-                    vk = 0x102
-                elif w_param == WM_MBUTTONDOWN:
-                    vk = 0x103
-                elif w_param == WM_XBUTTONDOWN and self.mouse_buttons == 5:
-                    ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    xb = (int(ms.mouseData) >> 16) & 0xFFFF
-                    if xb == XBUTTON1:
-                        vk = 0x104
-                    elif xb == XBUTTON2:
-                        vk = 0x105
-                if vk is not None:
-                    ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    self._emit(vk, int(ms.time))
-        except Exception:
-            pass
-        return self.user32.CallNextHookEx(None, n_code, w_param, l_param)
 
     def set_mouse(self, on, buttons):
         self.mouse_on = bool(on)
-        self.mouse_buttons = 3 if buttons not in (3, 5) else int(buttons)
+        self.mouse_buttons = 5 if buttons not in (3, 5) else int(buttons)
+
+    def _emit(self, vk):
+        try:
+            self.q.put_nowait(vk)
+        except Exception:
+            pass
+
+    def _query(self, u, query_vk, emit_vk=None):
+        """查询 query_vk，若期间有新按下就发出 emit_vk。
+
+        第 0 位（toggle）= 自上次调用本函数以来该键从抬起变为按下，
+        查询后自动清零。直接用它计一次按下即可；长按自动重复不会重复置位。
+        """
+        state = u.GetAsyncKeyState(query_vk) & 0xFFFF
+        if state & 0x0001:
+            self._emit(emit_vk if emit_vk is not None else query_vk)
 
     def run(self):
         try:
-            self.user32 = ctypes.WinDLL("user32", use_last_error=True)
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            u = self.user32
-            u.SetWindowsHookExW.restype = ctypes.c_void_p
-            u.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, ctypes.c_void_p, wintypes.DWORD)
-            u.CallNextHookEx.restype = LRESULT
-            u.CallNextHookEx.argtypes = (ctypes.c_void_p, ctypes.c_int,
-                                         wintypes.WPARAM, wintypes.LPARAM)
-            u.UnhookWindowsHookEx.restype = wintypes.BOOL
-            u.UnhookWindowsHookEx.argtypes = (ctypes.c_void_p,)
-            u.GetMessageW.restype = ctypes.c_int
-            u.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), ctypes.c_void_p,
-                                      wintypes.UINT, wintypes.UINT)
-            u.TranslateMessage.argtypes = (ctypes.POINTER(wintypes.MSG),)
-            u.DispatchMessageW.argtypes = (ctypes.POINTER(wintypes.MSG),)
-            u.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT,
-                                             wintypes.WPARAM, wintypes.LPARAM)
-
-            self.tid = int(kernel32.GetCurrentThreadId())
-            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-            kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
-            hmod = kernel32.GetModuleHandleW(None)
-
-            self.kb_hook = u.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_ref, hmod, 0)
-            if not self.kb_hook:
-                self.error = ctypes.get_last_error()
-                self.ready.set()
-                return
-            self.ms_hook = u.SetWindowsHookExW(WH_MOUSE_LL, self._ms_ref, hmod, 0)
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            u.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+            u.GetAsyncKeyState.restype = ctypes.c_short
+            self.user32 = u
+            # 第一次调用会消费历史 toggle 位，所以先空跑一遍再开始正式计数
+            for vk in self.vks:
+                u.GetAsyncKeyState(vk)
+            for real, _code in MOUSE_REAL_TO_CODE:
+                u.GetAsyncKeyState(real)
             self.ready.set()
 
-            msg = wintypes.MSG()
-            while not self.stopping:
-                r = u.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                if r == 0 or r == -1:
-                    break
-                u.TranslateMessage(ctypes.byref(msg))
-                u.DispatchMessageW(ctypes.byref(msg))
+            while not self.stopping.wait(self.POLL_INTERVAL):
+                for vk in self.vks:
+                    self._query(u, vk)
+                if self.mouse_on:
+                    for real, code in MOUSE_REAL_TO_CODE:
+                        if real in (0x05, 0x06) and self.mouse_buttons != 5:
+                            continue
+                        self._query(u, real, code)   # 查真实键，发合成码
         except Exception as exc:
             self.error = getattr(exc, "winerror", 0) or 1
             self.ready.set()
-        finally:
-            try:
-                if self.user32:
-                    for h in (self.kb_hook, self.ms_hook):
-                        if h:
-                            self.user32.UnhookWindowsHookEx(h)
-                self.kb_hook = self.ms_hook = None
-            except Exception:
-                pass
 
     def stop(self):
-        self.stopping = True
-        try:
-            if self.tid and self.user32:
-                self.user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
-        except Exception:
-            pass
+        self.stopping.set()
 
 
 # ---------------------------------------------------------------- 托盘
@@ -2086,12 +2010,12 @@ class StatsApp(object):
 
     def update_status(self):
         if self.hook.error:
-            msg = "全局钩子未装上（错误码 %s）" % self.hook.error
-        elif self.hook.kb_hook:
-            msg = ("全局钩子运行中 · 键盘 / 鼠标跨应用统计 · "
+            msg = "输入采集未启动（错误码 %s）" % self.hook.error
+        elif self.hook.ready.is_set():
+            msg = ("被动采集运行中（GetAsyncKeyState）· 不挂钩子 · 不注册回调 · "
                    "只计次数，不记录任何输入内容")
         else:
-            msg = "全局钩子启动中…"
+            msg = "输入采集启动中…"
         self.status_label.configure(text=msg)
 
     # ---------------------------------------------------------- 绘制：主页键盘
@@ -3105,7 +3029,7 @@ class StatsApp(object):
 
     def on_help(self):
         Dialog(self._dialog_parent(), "使用说明",
-               "· 全局统计：WH_KEYBOARD_LL / WH_MOUSE_LL 钩子，前台是任何程序都能计数。\n"
+               "· 被动采集：GetAsyncKeyState 轮询，不挂钩子/不注册回调，反作弊无可检测注册行为。\n"
                "· 只记录「哪个键被按了多少次」，不记录输入内容 / 窗口标题 / 鼠标坐标。\n"
                "· 主页只看今天；统计页可选 日 / 月 / 年，左边键盘，右边总数热力图。\n"
                "· 鼠标：左键 / 右键各显示次数，中下部是侧键合计；滚轮不计数。\n"
@@ -3182,8 +3106,10 @@ def selftest():
     root.update()
     app.draw_board()
     root.update()
-    check("钩子已安装", bool(app.hook.kb_hook), "错误码 %s" % app.hook.error)
-    check("鼠标钩子常开", bool(app.hook.ms_hook) and app.hook.mouse_on)
+    check("被动采集已启动", app.hook.ready.is_set() and app.hook.error == 0,
+          "错误码 %s" % app.hook.error)
+    check("轮询线程存活", app.hook.is_alive() and app.hook.mouse_on)
+    check("不再注册全局钩子", app.hook.kb_hook is None and app.hook.ms_hook is None)
     check("统计页键位", len(app.rects) == len(KEYS), "%d" % len(app.rects))
 
     for pg in ("主页", "统计", "设置"):
@@ -3494,7 +3420,7 @@ def _run_app():
     app = StatsApp(root)
     if app.hook.error:
         Dialog(root, APP_NAME,
-               "全局键盘钩子没有装上（错误码 %s）。\n窗口还能用，但不会统计新按键。"
+               "输入采集没有启动（错误码 %s）。\n窗口还能用，但不会统计新按键。"
                % app.hook.error)
     root.mainloop()
     try:

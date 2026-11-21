@@ -50,9 +50,14 @@ class INPUT(ctypes.Structure):
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 
-def send_vk(vk, times=1, hold_repeat=0):
-    seq = []
+def send_vk(vk, times=1, hold_repeat=0, gap=0.03):
+    """每次按下之间留 gap 秒。
+
+    GetAsyncKeyState 是 10ms 轮询，瞬间连发会被合并成一次（真实手指做不到）。
+    所以要按真人的节奏注入，每次按下之间至少间隔一个轮询周期。
+    """
     for _ in range(times):
+        seq = []
         for _r in range(1 + hold_repeat):
             inp = INPUT(type=1)
             inp.u.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
@@ -60,8 +65,10 @@ def send_vk(vk, times=1, hold_repeat=0):
         inp = INPUT(type=1)
         inp.u.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
         seq.append(inp)
-    arr = (INPUT * len(seq))(*seq)
-    user32.SendInput(len(seq), ctypes.byref(arr), ctypes.sizeof(INPUT))
+        arr = (INPUT * len(seq))(*seq)
+        user32.SendInput(len(seq), ctypes.byref(arr), ctypes.sizeof(INPUT))
+        if gap:
+            time.sleep(gap)
 
 
 results = []
@@ -78,7 +85,8 @@ app = K.StatsApp(root, cfg={"topmost": False, "compact": False, "repeat_ms": 0,
                             "pinned": [], "geometry": "900x420"},
                  store=st, selftest=True)
 root.update()
-check("钩子已安装", bool(app.hook.kb_hook), "err=%s" % app.hook.error)
+check("被动采集已启动", app.hook.ready.is_set() and app.hook.error == 0,
+      "err=%s" % app.hook.error)
 
 # 1) 普通单次按键（用增量断言，避免真人按键干扰）
 start_counts = st.range_counts(None, None)
